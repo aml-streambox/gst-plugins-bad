@@ -89,6 +89,7 @@ typedef struct
   guint32 stream_id;
 
   GPtrArray *headers;
+  gboolean headers_have_enhanced_video_metadata;
   guint64 last_ts, base_ts;     /* timestamp fixup */
 } GstRtmp2Sink;
 
@@ -146,6 +147,7 @@ enum
   PROP_TIMEOUT,
   PROP_TLS_VALIDATION_FLAGS,
   PROP_FLASH_VERSION,
+  PROP_ENHANCED_CODECS,
   PROP_ASYNC_CONNECT,
   PROP_PEAK_KBPS,
   PROP_CHUNK_SIZE,
@@ -212,6 +214,11 @@ gst_rtmp2_sink_class_init (GstRtmp2SinkClass * klass)
       "tls-validation-flags");
   g_object_class_override_property (gobject_class, PROP_FLASH_VERSION,
       "flash-version");
+
+  g_object_class_install_property (gobject_class, PROP_ENHANCED_CODECS,
+      g_param_spec_string ("enhanced-codecs", "Enhanced RTMP codecs",
+          "Comma-separated Enhanced RTMP codec FourCC list to advertise in connect",
+          NULL, G_PARAM_READWRITE | G_PARAM_STATIC_STRINGS));
 
   g_object_class_install_property (gobject_class, PROP_ASYNC_CONNECT,
       g_param_spec_boolean ("async-connect", "Async connect",
@@ -356,6 +363,12 @@ gst_rtmp2_sink_set_property (GObject * object, guint property_id,
       self->location.flash_ver = g_value_dup_string (value);
       GST_OBJECT_UNLOCK (self);
       break;
+    case PROP_ENHANCED_CODECS:
+      GST_OBJECT_LOCK (self);
+      g_free (self->location.enhanced_codecs);
+      self->location.enhanced_codecs = g_value_dup_string (value);
+      GST_OBJECT_UNLOCK (self);
+      break;
     case PROP_ASYNC_CONNECT:
       GST_OBJECT_LOCK (self);
       self->async_connect = g_value_get_boolean (value);
@@ -463,6 +476,11 @@ gst_rtmp2_sink_get_property (GObject * object, guint property_id,
     case PROP_FLASH_VERSION:
       GST_OBJECT_LOCK (self);
       g_value_set_string (value, self->location.flash_ver);
+      GST_OBJECT_UNLOCK (self);
+      break;
+    case PROP_ENHANCED_CODECS:
+      GST_OBJECT_LOCK (self);
+      g_value_set_string (value, self->location.enhanced_codecs);
       GST_OBJECT_UNLOCK (self);
       break;
     case PROP_ASYNC_CONNECT:
@@ -658,42 +676,47 @@ gst_rtmp2_sink_unlock_stop (GstBaseSink * sink)
 }
 
 static gboolean
-buffer_to_message (GstRtmp2Sink * self, GstBuffer * buffer, GstBuffer ** outbuf)
+buffer_to_messages (GstRtmp2Sink * self, GstBuffer * buffer,
+    GPtrArray * messages)
 {
-  GstBuffer *message;
-  GstRtmpFlvTagHeader header;
-  guint64 timestamp;
-  guint32 cstream;
+  GstMapInfo info;
+  gsize offset = 0;
 
-  {
-    GstMapInfo info;
+  g_return_val_if_fail (messages != NULL, FALSE);
 
-    if (G_UNLIKELY (!gst_buffer_map (buffer, &info, GST_MAP_READ))) {
-      GST_ERROR_OBJECT (self, "map failed: %" GST_PTR_FORMAT, buffer);
-      return FALSE;
-    }
+  if (G_UNLIKELY (!gst_buffer_map (buffer, &info, GST_MAP_READ))) {
+    GST_ERROR_OBJECT (self, "map failed: %" GST_PTR_FORMAT, buffer);
+    return FALSE;
+  }
 
-    /* FIXME: This is ugly and only works behind flvmux.
-     *        Implement true RTMP muxing. */
+  /* FIXME: This is ugly and only works behind flvmux.
+   *        Implement true RTMP muxing. */
 
-    if (G_UNLIKELY (info.size >= 4 && memcmp (info.data, "FLV", 3) == 0)) {
-      /* drop the header, we don't need it */
-      GST_DEBUG_OBJECT (self, "ignoring FLV header: %" GST_PTR_FORMAT, buffer);
-      gst_buffer_unmap (buffer, &info);
-      *outbuf = NULL;
-      return TRUE;
-    }
+  if (G_UNLIKELY (info.size >= 13 && memcmp (info.data, "FLV", 3) == 0)) {
+    GST_DEBUG_OBJECT (self, "skipping FLV file header: %" GST_PTR_FORMAT,
+        buffer);
+    offset = 13;
+  }
 
-    if (!gst_rtmp_flv_tag_parse_header (&header, info.data, info.size)) {
+  while (offset < info.size) {
+    GstBuffer *message;
+    GstRtmpFlvTagHeader header;
+    guint64 timestamp;
+    guint32 cstream;
+    gsize remaining = info.size - offset;
+
+    if (!gst_rtmp_flv_tag_parse_header (&header, info.data + offset,
+            remaining)) {
       GST_ERROR_OBJECT (self, "too small for tag header: %" GST_PTR_FORMAT,
           buffer);
       gst_buffer_unmap (buffer, &info);
       return FALSE;
     }
 
-    if (info.size < header.total_size) {
+    if (remaining < header.total_size) {
       GST_ERROR_OBJECT (self, "too small for tag body: buffer %" G_GSIZE_FORMAT
-          ", tag %" G_GSIZE_FORMAT, info.size, header.total_size);
+          ", offset %" G_GSIZE_FORMAT ", tag %" G_GSIZE_FORMAT,
+          info.size, offset, header.total_size);
       gst_buffer_unmap (buffer, &info);
       return FALSE;
     }
@@ -722,53 +745,98 @@ buffer_to_message (GstRtmp2Sink * self, GstBuffer * buffer, GstBuffer ** outbuf)
     timestamp += self->base_ts;
     self->last_ts = timestamp;
 
-    gst_buffer_unmap (buffer, &info);
+    switch (header.type) {
+      case GST_RTMP_MESSAGE_TYPE_DATA_AMF0:
+        cstream = 4;
+        break;
+
+      case GST_RTMP_MESSAGE_TYPE_AUDIO:
+        cstream = 5;
+        break;
+
+      case GST_RTMP_MESSAGE_TYPE_VIDEO:
+        cstream = 6;
+        break;
+
+      default:
+        GST_ERROR_OBJECT (self, "unknown tag type %d", header.type);
+        gst_buffer_unmap (buffer, &info);
+        return FALSE;
+    }
+
+    /* May not know stream ID yet; set later */
+    message = gst_rtmp_message_new (header.type, cstream, 0);
+    message = gst_buffer_append_region (message, gst_buffer_ref (buffer),
+        offset + GST_RTMP_FLV_TAG_HEADER_SIZE, header.payload_size);
+
+    GST_BUFFER_DTS (message) = timestamp * GST_MSECOND;
+    g_ptr_array_add (messages, message);
+
+    offset += header.total_size;
   }
 
-  switch (header.type) {
-    case GST_RTMP_MESSAGE_TYPE_DATA_AMF0:
-      cstream = 4;
-      break;
-
-    case GST_RTMP_MESSAGE_TYPE_AUDIO:
-      cstream = 5;
-      break;
-
-    case GST_RTMP_MESSAGE_TYPE_VIDEO:
-      cstream = 6;
-      break;
-
-    default:
-      GST_ERROR_OBJECT (self, "unknown tag type %d", header.type);
-      return FALSE;
-  }
-
-  /* May not know stream ID yet; set later */
-  message = gst_rtmp_message_new (header.type, cstream, 0);
-  message = gst_buffer_append_region (message, gst_buffer_ref (buffer),
-      GST_RTMP_FLV_TAG_HEADER_SIZE, header.payload_size);
-
-  GST_BUFFER_DTS (message) = timestamp * GST_MSECOND;
-
-  *outbuf = message;
+  gst_buffer_unmap (buffer, &info);
   return TRUE;
+}
+
+static gboolean
+buffer_has_enhanced_video_metadata (GstBuffer * buffer)
+{
+  GstMapInfo info;
+  gsize offset = 0;
+  gboolean ret = FALSE;
+
+  if (G_UNLIKELY (!gst_buffer_map (buffer, &info, GST_MAP_READ)))
+    return FALSE;
+
+  if (info.size >= 13 && memcmp (info.data, "FLV", 3) == 0)
+    offset = 13;
+
+  while (offset + GST_RTMP_FLV_TAG_HEADER_SIZE <= info.size) {
+    GstRtmpFlvTagHeader header;
+    const guint8 *payload;
+    gsize remaining = info.size - offset;
+
+    if (!gst_rtmp_flv_tag_parse_header (&header, info.data + offset,
+            remaining) || remaining < header.total_size)
+      break;
+
+    payload = info.data + offset + GST_RTMP_FLV_TAG_HEADER_SIZE;
+    if (header.type == GST_RTMP_MESSAGE_TYPE_VIDEO &&
+        header.payload_size >= 5 && (payload[0] & 0x80) != 0 &&
+        (payload[0] & 0x0f) == 4) {
+      ret = TRUE;
+      break;
+    }
+
+    offset += header.total_size;
+  }
+
+  gst_buffer_unmap (buffer, &info);
+  return ret;
 }
 
 static gboolean
 should_drop_header (GstRtmp2Sink * self, GstBuffer * buffer)
 {
   guint len;
+  gboolean buffer_has_metadata;
+  gboolean headers_have_metadata;
 
   if (G_LIKELY (!GST_BUFFER_FLAG_IS_SET (buffer, GST_BUFFER_FLAG_HEADER))) {
     return FALSE;
   }
 
+  buffer_has_metadata = buffer_has_enhanced_video_metadata (buffer);
+
   g_mutex_lock (&self->lock);
   len = self->headers->len;
+  headers_have_metadata = self->headers_have_enhanced_video_metadata;
   g_mutex_unlock (&self->lock);
 
-  /* Drop header buffers when we have streamheader caps */
-  return len > 0;
+  /* Drop duplicate header buffers when caps carried streamheaders, but keep
+   * Enhanced RTMP video metadata when it was not already present there. */
+  return len > 0 && (!buffer_has_metadata || headers_have_metadata);
 }
 
 static void
@@ -821,8 +889,9 @@ static GstFlowReturn
 gst_rtmp2_sink_render (GstBaseSink * sink, GstBuffer * buffer)
 {
   GstRtmp2Sink *self = GST_RTMP2_SINK (sink);
-  GstBuffer *message;
+  GPtrArray *messages;
   GstFlowReturn ret;
+  guint i;
 
   if (G_UNLIKELY (should_drop_header (self, buffer))) {
     GST_DEBUG_OBJECT (self, "Skipping header %" GST_PTR_FORMAT, buffer);
@@ -831,14 +900,18 @@ gst_rtmp2_sink_render (GstBaseSink * sink, GstBuffer * buffer)
 
   GST_LOG_OBJECT (self, "render %" GST_PTR_FORMAT, buffer);
 
-  if (G_UNLIKELY (!buffer_to_message (self, buffer, &message))) {
+  messages = g_ptr_array_new_with_free_func
+      ((GDestroyNotify) gst_mini_object_unref);
+  if (G_UNLIKELY (!buffer_to_messages (self, buffer, messages))) {
     GST_ELEMENT_ERROR (self, STREAM, FAILED, ("Failed to convert FLV to RTMP"),
-        ("Failed to convert %" GST_PTR_FORMAT, message));
+        ("Failed to convert %" GST_PTR_FORMAT, buffer));
+    g_ptr_array_unref (messages);
     return GST_FLOW_ERROR;
   }
 
-  if (G_UNLIKELY (!message)) {
+  if (G_UNLIKELY (messages->len == 0)) {
     GST_DEBUG_OBJECT (self, "Skipping %" GST_PTR_FORMAT, buffer);
+    g_ptr_array_unref (messages);
     return GST_FLOW_OK;
   }
 
@@ -861,27 +934,30 @@ gst_rtmp2_sink_render (GstBaseSink * sink, GstBuffer * buffer)
     g_cond_wait (&self->cond, &self->lock);
   }
 
-  if (G_UNLIKELY (!is_running (self))) {
-    gst_buffer_unref (message);
-    ret = GST_FLOW_FLUSHING;
-  } else if (G_UNLIKELY (!self->connection)) {
-    gst_buffer_unref (message);
+  if (G_UNLIKELY (!self->connection)) {
     /* send_connect_error has sent an ERROR message */
     ret = GST_FLOW_ERROR;
+  } else if (G_UNLIKELY (!is_running (self))) {
+    ret = GST_FLOW_FLUSHING;
   } else {
     send_streamheader (self);
-    send_message (self, message);
+    for (i = 0; i < messages->len; i++)
+      send_message (self, g_ptr_array_index (messages, i));
+    g_ptr_array_set_free_func (messages, NULL);
     ret = GST_FLOW_OK;
   }
 
   g_mutex_unlock (&self->lock);
+  g_ptr_array_unref (messages);
   return ret;
 }
 
 static gboolean
 add_streamheader (GstRtmp2Sink * self, const GValue * value)
 {
-  GstBuffer *buffer, *message;
+  GstBuffer *buffer;
+  GPtrArray *messages;
+  guint i;
 
   g_return_val_if_fail (value, FALSE);
 
@@ -893,19 +969,28 @@ add_streamheader (GstRtmp2Sink * self, const GValue * value)
 
   buffer = gst_value_get_buffer (value);
 
-  if (!buffer_to_message (self, buffer, &message)) {
+  messages = g_ptr_array_new_with_free_func
+      ((GDestroyNotify) gst_mini_object_unref);
+  if (!buffer_to_messages (self, buffer, messages)) {
     GST_ERROR_OBJECT (self, "Failed to read streamheader %" GST_PTR_FORMAT,
         buffer);
+    g_ptr_array_unref (messages);
     return FALSE;
   }
 
-  if (message) {
-    GST_DEBUG_OBJECT (self, "Adding streamheader %" GST_PTR_FORMAT, buffer);
-    g_ptr_array_add (self->headers, message);
+  if (messages->len > 0) {
+    GST_DEBUG_OBJECT (self, "Adding streamheader %" GST_PTR_FORMAT
+        " as %u messages", buffer, messages->len);
+    for (i = 0; i < messages->len; i++)
+      g_ptr_array_add (self->headers, g_ptr_array_index (messages, i));
+    g_ptr_array_set_free_func (messages, NULL);
+    if (buffer_has_enhanced_video_metadata (buffer))
+      self->headers_have_enhanced_video_metadata = TRUE;
   } else {
     GST_DEBUG_OBJECT (self, "Skipping streamheader %" GST_PTR_FORMAT, buffer);
   }
 
+  g_ptr_array_unref (messages);
   return TRUE;
 }
 
@@ -920,6 +1005,7 @@ gst_rtmp2_sink_set_caps (GstBaseSink * sink, GstCaps * caps)
   GST_DEBUG_OBJECT (self, "setcaps %" GST_PTR_FORMAT, caps);
 
   g_ptr_array_set_size (self->headers, 0);
+  self->headers_have_enhanced_video_metadata = FALSE;
 
   s = gst_caps_get_structure (caps, 0);
   streamheader = gst_structure_get_value (s, "streamheader");
@@ -1075,13 +1161,16 @@ put_chunk (GstRtmpConnection * connection, gpointer user_data)
 }
 
 static void
-error_callback (GstRtmpConnection * connection, GstRtmp2Sink * self)
+error_callback (GstRtmpConnection * connection, const GError * error,
+    GstRtmp2Sink * self)
 {
   g_mutex_lock (&self->lock);
   if (self->cancellable) {
     g_cancellable_cancel (self->cancellable);
   } else if (self->loop) {
-    GST_ELEMENT_ERROR (self, RESOURCE, WRITE, ("Connection error"), (NULL));
+    GST_ELEMENT_ERROR (self, RESOURCE, WRITE,
+        ("Connection error: %s", error->message),
+        ("domain %s, code %d", g_quark_to_string (error->domain), error->code));
     stop_task (self);
   }
   g_mutex_unlock (&self->lock);
@@ -1097,26 +1186,23 @@ send_connect_error (GstRtmp2Sink * self, GError * error)
   }
 
   if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) {
-    GST_DEBUG_OBJECT (self, "Connection was cancelled (%s)",
-        GST_STR_NULL (error->message));
+    GST_DEBUG_OBJECT (self, "Connection was cancelled: %s", error->message);
     return;
   }
 
-  GST_ERROR_OBJECT (self, "Failed to connect (%s:%d): %s",
-      g_quark_to_string (error->domain), error->code,
-      GST_STR_NULL (error->message));
+  GST_ERROR_OBJECT (self, "Failed to connect: %s %d %s",
+      g_quark_to_string (error->domain), error->code, error->message);
 
   if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_PERMISSION_DENIED)) {
     GST_ELEMENT_ERROR (self, RESOURCE, NOT_AUTHORIZED,
-        ("Not authorized to connect"), ("%s", GST_STR_NULL (error->message)));
+        ("Not authorized to connect: %s", error->message), (NULL));
   } else if (g_error_matches (error, G_IO_ERROR, G_IO_ERROR_CONNECTION_REFUSED)) {
     GST_ELEMENT_ERROR (self, RESOURCE, OPEN_READ,
-        ("Could not connect"), ("%s", GST_STR_NULL (error->message)));
+        ("Connection refused: %s", error->message), (NULL));
   } else {
     GST_ELEMENT_ERROR (self, RESOURCE, FAILED,
-        ("Failed to connect"),
-        ("error %s:%d: %s", g_quark_to_string (error->domain), error->code,
-            GST_STR_NULL (error->message)));
+        ("Failed to connect: %s", error->message),
+        ("domain %s, code %d", g_quark_to_string (error->domain), error->code));
   }
 }
 

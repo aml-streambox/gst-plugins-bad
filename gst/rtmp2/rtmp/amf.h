@@ -59,6 +59,7 @@ GstAmfNode * gst_amf_node_new_boolean (gboolean value);
 GstAmfNode * gst_amf_node_new_string (const gchar * value, gssize size);
 GstAmfNode * gst_amf_node_new_take_string (gchar * value, gssize size);
 GstAmfNode * gst_amf_node_new_object (void);
+GstAmfNode * gst_amf_node_new_strict_array (void);
 
 GstAmfNode * gst_amf_node_copy (const GstAmfNode * node);
 void gst_amf_node_free (gpointer ptr);
@@ -96,6 +97,8 @@ void gst_amf_node_append_field_string (GstAmfNode * node,
     const gchar * name, const gchar * value, gssize size);
 void gst_amf_node_append_field_take_string (GstAmfNode * node,
     const gchar * name, gchar * value, gssize size);
+void gst_amf_node_append_take_element (GstAmfNode * node,
+    GstAmfNode * value);
 
 void gst_amf_node_dump (const GstAmfNode * node, gint indent,
     GString * string);

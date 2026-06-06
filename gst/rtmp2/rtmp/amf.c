@@ -229,6 +229,12 @@ gst_amf_node_new_object (void)
 }
 
 GstAmfNode *
+gst_amf_node_new_strict_array (void)
+{
+  return node_new (GST_AMF_TYPE_STRICT_ARRAY);
+}
+
+GstAmfNode *
 gst_amf_node_copy (const GstAmfNode * node)
 {
   GstAmfNode *copy;
@@ -497,6 +503,16 @@ gst_amf_node_append_field_take_string (GstAmfNode * node, const gchar * name,
 {
   gst_amf_node_append_take_field (node, name,
       gst_amf_node_new_take_string (value, size));
+}
+
+void
+gst_amf_node_append_take_element (GstAmfNode * node, GstAmfNode * value)
+{
+  g_return_if_fail (node);
+  g_return_if_fail (value);
+  g_return_if_fail (node->type == GST_AMF_TYPE_STRICT_ARRAY);
+
+  append_element (node, value);
 }
 
 /* Dumper *******************************************************************/
@@ -1100,6 +1116,16 @@ serialize_ecma_array (GByteArray * array, const GstAmfNode * node)
 }
 
 static void
+serialize_strict_array (GByteArray * array, const GstAmfNode * node)
+{
+  guint i, len = gst_amf_node_get_num_elements (node);
+
+  serialize_u32 (array, len);
+  for (i = 0; i < len; i++)
+    serialize_value (array, get_element (node, i));
+}
+
+static void
 serialize_value (GByteArray * array, const GstAmfNode * node)
 {
   serialize_u8 (array, node->type);
@@ -1121,6 +1147,9 @@ serialize_value (GByteArray * array, const GstAmfNode * node)
       break;
     case GST_AMF_TYPE_ECMA_ARRAY:
       serialize_ecma_array (array, node);
+      break;
+    case GST_AMF_TYPE_STRICT_ARRAY:
+      serialize_strict_array (array, node);
       break;
     case GST_AMF_TYPE_NULL:
     case GST_AMF_TYPE_UNDEFINED:

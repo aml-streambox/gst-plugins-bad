@@ -95,6 +95,7 @@ typedef struct _GstRtmpLocation
   gint timeout;
   GTlsCertificateFlags tls_flags;
   gchar *flash_ver;
+  gchar *enhanced_codecs;
   gboolean publish;
 } GstRtmpLocation;
 
